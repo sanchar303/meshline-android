@@ -9,7 +9,7 @@ data class MeshState(
     val status: String = "Mesh paused",
     /** Distinct Meshline advertisers seen in the last discovery window. */
     val nearbyPeers: Int = 0,
-    /** GATT sessions currently ready for exchanging packets. */
+    /** Nearby Connections peer links currently ready for exchanging packets. */
     val connectedPeers: Int = 0
 )
 

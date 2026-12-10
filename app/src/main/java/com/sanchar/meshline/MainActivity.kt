@@ -46,21 +46,11 @@ private fun MeshlineRoot() {
     var legacyBackgroundAccessMissing by rememberSaveable { mutableStateOf(false) }
     val meshState by MeshRuntime.state.collectAsStateWithLifecycle()
 
-    val requiredBluetoothPermissions = remember {
-        if (Build.VERSION.SDK_INT >= 31) {
-            listOf(
-                android.Manifest.permission.BLUETOOTH_SCAN,
-                android.Manifest.permission.BLUETOOTH_ADVERTISE,
-                android.Manifest.permission.BLUETOOTH_CONNECT
-            )
-        } else {
-            listOf(android.Manifest.permission.ACCESS_FINE_LOCATION)
-        }
-    }
+    val requiredTransportPermissions = remember { BleMeshService.requiredPermissions() }
     val requestedPermissions = remember {
-        requiredBluetoothPermissions + if (Build.VERSION.SDK_INT >= 33) {
-            listOf(android.Manifest.permission.POST_NOTIFICATIONS)
-        } else emptyList()
+        (requiredTransportPermissions + BleMeshService.requiredFilePermissions() +
+            if (Build.VERSION.SDK_INT >= 33) listOf(android.Manifest.permission.POST_NOTIFICATIONS)
+            else emptyList()).distinct()
     }
 
     val bluetoothEnableLauncher = rememberLauncherForActivityResult(
@@ -114,7 +104,7 @@ private fun MeshlineRoot() {
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
-        val bluetoothGranted = requiredBluetoothPermissions.all { permission ->
+        val bluetoothGranted = requiredTransportPermissions.all { permission ->
             results[permission] == true || ContextCompat.checkSelfPermission(
                 context,
                 permission
@@ -123,10 +113,10 @@ private fun MeshlineRoot() {
         if (bluetoothGranted) {
             requestLegacyBackgroundPermissionThenStart()
         } else {
-            permissionMessage = if (Build.VERSION.SDK_INT >= 31) {
-                "Allow Nearby Devices so Meshline can discover and relay messages."
-            } else {
-                "Allow location access so Android can provide nearby Bluetooth scan results. Meshline does not read GPS location."
+            permissionMessage = when {
+                Build.VERSION.SDK_INT >= 33 -> "Allow Nearby Devices and nearby Wi-Fi so Meshline can discover phones and transfer messages/photos offline."
+                Build.VERSION.SDK_INT >= 31 -> "Allow Nearby Devices and location access so Meshline can discover phones offline. Meshline does not read GPS location."
+                else -> "Allow location access so Android can provide nearby Bluetooth discovery. Meshline does not read GPS location."
             }
         }
     }
@@ -145,7 +135,7 @@ private fun MeshlineRoot() {
     LaunchedEffect(profile?.userId) {
         // Capture the delegated state once so Kotlin can safely smart-cast it.
         val currentProfile = profile ?: return@LaunchedEffect
-        val allBluetoothPermissionsGranted = requiredBluetoothPermissions.all {
+        val allBluetoothPermissionsGranted = requiredTransportPermissions.all {
             ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
         }
         val manager = context.getSystemService(android.content.Context.BLUETOOTH_SERVICE) as BluetoothManager

@@ -13,14 +13,20 @@ android {
         applicationId = "com.sanchar.meshline"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 8
+        versionName = "1.6.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
     }
 
     buildTypes {
+        debug {
+            // Keep test APKs side-by-side with any previously installed build so
+            // users can validate the new transport without uninstalling and losing local chat data.
+            applicationIdSuffix = ".debug2"
+            versionNameSuffix = "-debug"
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
@@ -59,6 +65,8 @@ dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2025.12.00")
     implementation(composeBom)
     androidTestImplementation(composeBom)
+
+    implementation("com.google.android.gms:play-services-nearby:19.5.1")
 
     implementation("androidx.core:core-ktx:1.17.0")
     implementation("androidx.activity:activity-compose:1.12.1")

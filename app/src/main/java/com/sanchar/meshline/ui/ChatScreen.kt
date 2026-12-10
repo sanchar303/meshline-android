@@ -147,7 +147,7 @@ fun ProfileSetupScreen(
             )
             Spacer(Modifier.height(11.dp))
             Text(
-                "Messages move from phone to phone over nearby Bluetooth connections. Create your permanent username to enter the room.",
+                "Messages move directly between nearby Meshline phones using Bluetooth and peer-to-peer Wi-Fi. No internet connection or manual pairing is needed. Google Play services is required.",
                 color = Color(0xFFAAB8C9),
                 fontSize = 14.sp,
                 lineHeight = 21.sp
@@ -295,23 +295,31 @@ fun ChatScreen(
         pendingAttachmentId = null
         errorText = ""
         scope.launch {
-            val inserted = AppGraph.repository.addMessage(message)
-            if (inserted) {
-                if (meshState.active) {
+            try {
+                val inserted = AppGraph.repository.addMessage(message)
+                if (inserted) {
+                    // Persist first. The service sends immediately when linked and also
+                    // includes this message in its next peer catch-up sync.
                     BleMeshService.sendMessage(context, message)
                     attachmentId?.let { id ->
-                        val bytes = withContext(Dispatchers.IO) { AttachmentStore.read(context, id) }
-                        if (bytes != null) {
-                            BleMeshService.sendAttachment(context, id, AttachmentStore.IMAGE_MIME, bytes)
-                        }
+                        BleMeshService.sendAttachment(context, id, AttachmentStore.IMAGE_MIME)
+                    }
+                    if (meshState.connectedPeers == 0) {
+                        Toast.makeText(
+                            context,
+                            "Saved on this phone. Waiting for a nearby Meshline data link to sync it.",
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
                 } else {
-                    Toast.makeText(
-                        context,
-                        "Saved on this phone. It will sync when a nearby Meshline phone connects.",
-                        Toast.LENGTH_LONG
-                    ).show()
+                    draft = body
+                    pendingAttachmentId = attachmentId
+                    errorText = "The message was not saved. Please try again."
                 }
+            } catch (error: Exception) {
+                draft = body
+                pendingAttachmentId = attachmentId
+                errorText = "Could not save message: ${error.localizedMessage ?: "storage error"}"
             }
         }
     }
@@ -384,10 +392,7 @@ fun ChatScreen(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        if (meshState.active) {
-                            if (meshState.nearbyPeers > 0) "Nearby Meshline phones detected. Messages relay automatically."
-                            else "Actively scanning for Meshline phones nearby…"
-                        } else meshState.status,
+                        meshState.status,
                         color = Color(0xFFACB9C7),
                         fontSize = 11.sp,
                         maxLines = 2,

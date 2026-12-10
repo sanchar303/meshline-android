@@ -1,6 +1,5 @@
 package com.sanchar.meshline.mesh
 
-import android.util.Base64
 import com.sanchar.meshline.data.DeletedMessageEntity
 import com.sanchar.meshline.data.MessageEntity
 import com.sanchar.meshline.data.ProfileEntity
@@ -10,23 +9,12 @@ import java.nio.charset.StandardCharsets
 
 private const val PROTOCOL_VERSION = 1
 
-/** One small image piece; pieces are independently relayed and reassembled on each phone. */
-data class AttachmentChunk(
-    val attachmentId: String,
-    val index: Int,
-    val total: Int,
-    val mimeType: String,
-    val bytes: ByteArray,
-    val hopsLeft: Int
-)
-
 data class DecodedPacket(
     val type: String,
     val messages: List<MessageEntity> = emptyList(),
     val profile: ProfileEntity? = null,
     val profiles: List<ProfileEntity> = emptyList(),
-    val deletions: List<DeletedMessageEntity> = emptyList(),
-    val attachmentChunk: AttachmentChunk? = null
+    val deletions: List<DeletedMessageEntity> = emptyList()
 )
 
 object MeshProtocol {
@@ -84,18 +72,6 @@ object MeshProtocol {
             .toByteArray(StandardCharsets.UTF_8)
     }
 
-    fun encodeAttachmentChunk(chunk: AttachmentChunk): ByteArray = JSONObject()
-        .put("v", PROTOCOL_VERSION)
-        .put("type", "attachment")
-        .put("attachmentId", chunk.attachmentId)
-        .put("index", chunk.index)
-        .put("total", chunk.total)
-        .put("mimeType", chunk.mimeType)
-        .put("data", Base64.encodeToString(chunk.bytes, Base64.NO_WRAP))
-        .put("hopsLeft", chunk.hopsLeft)
-        .toString()
-        .toByteArray(StandardCharsets.UTF_8)
-
     fun decode(bytes: ByteArray): DecodedPacket? = runCatching {
         val root = JSONObject(String(bytes, StandardCharsets.UTF_8))
         if (root.optInt("v", -1) != PROTOCOL_VERSION) return null
@@ -142,10 +118,6 @@ object MeshProtocol {
                 }
                 DecodedPacket("profiles", profiles = profiles)
             }
-            "attachment" -> DecodedPacket(
-                type = "attachment",
-                attachmentChunk = parseAttachmentChunk(root)
-            )
             else -> null
         }
     }.getOrNull()
@@ -219,23 +191,5 @@ object MeshProtocol {
         hopsLeft = item.optInt("hopsLeft", 64).coerceIn(0, 64)
     )
 
-    private fun parseAttachmentChunk(item: JSONObject): AttachmentChunk {
-        val id = item.getString("attachmentId").take(64)
-        require(id.matches(Regex("^[a-fA-F0-9-]{36}$")))
-        val index = item.getInt("index")
-        val total = item.getInt("total")
-        require(total in 1..32 && index in 0 until total)
-        val mimeType = item.optString("mimeType", "image/jpeg")
-        require(mimeType == "image/jpeg")
-        val data = Base64.decode(item.getString("data"), Base64.DEFAULT)
-        require(data.isNotEmpty() && data.size <= 1800)
-        return AttachmentChunk(
-            attachmentId = id,
-            index = index,
-            total = total,
-            mimeType = mimeType,
-            bytes = data,
-            hopsLeft = item.optInt("hopsLeft", 64).coerceIn(0, 64)
-        )
-    }
+
 }
