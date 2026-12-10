@@ -75,15 +75,15 @@ jobs:
             "platforms;android-36" \
             "build-tools;36.0.0"
 
-      - name: Install Gradle 8.13
+      - name: Install Gradle 8.14.8
         shell: bash
         run: |
           set -euo pipefail
           curl --fail --location --retry 3 \
-            https://services.gradle.org/distributions/gradle-8.13-bin.zip \
-            --output "$RUNNER_TEMP/gradle-8.13-bin.zip"
-          unzip -q "$RUNNER_TEMP/gradle-8.13-bin.zip" -d "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/gradle-8.13/bin" >> "$GITHUB_PATH"
+            https://services.gradle.org/distributions/gradle-8.14.8-bin.zip \
+            --output "$RUNNER_TEMP/gradle-8.14.8-bin.zip"
+          unzip -q "$RUNNER_TEMP/gradle-8.14.8-bin.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/gradle-8.14.8/bin" >> "$GITHUB_PATH"
 
       - name: Build APK
         run: gradle --no-daemon --stacktrace clean assembleDebug
