@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Meshline</string>
+    <string name="mesh_channel_name">Mesh connection</string>
+    <string name="chat_channel_name">Public chat messages</string>
+</resources>
