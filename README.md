@@ -1,95 +1,200 @@
-# Meshline — offline public mesh chat for Android
+# Meshline
 
-Meshline is a native Android prototype for one open public room. Phones discover one another and exchange messages directly using Google Nearby Connections. The transport can use Bluetooth/BLE for discovery and peer-to-peer Wi-Fi for higher-throughput data transfer. It does not require an Internet connection, a cloud server, a router, or manual Bluetooth pairing. Google Play services must be installed and up to date on each phone.
+**An experimental offline public chat for Android, built around nearby peer-to-peer connections.**
 
-## Included features
+Meshline is a native Android app with one shared public room. Nearby phones running Meshline can discover one another, exchange messages and photos, and pass stored messages onward when they later meet other Meshline phones. The goal is to make simple public communication possible when an Internet connection is unavailable.
 
-- **One public room:** every Meshline installation uses the same public room.
-- **Permanent username:** chosen once during setup and locked in the app. Usernames are normalized to lowercase. Two offline users can still independently choose the same username because there is no global username registry.
-- **Editable profile:** display name and bio can be edited; tapping a message author's name opens their cached public profile.
-- **Local database:** messages, profiles, deletion tombstones and seen-message IDs are stored in Room/SQLite.
-- **Store-and-forward mesh:** received public messages and profiles are saved, deduplicated and relayed to other connected phones with a hop limit.
-- **Sender-only deletion:** only the author can delete their own message in the UI. Deletion tombstones propagate to connected phones and are shared again when offline phones reconnect.
-- **Clickable URLs:** common links and domain names are detected in message text and opened by the phone's browser.
-- **Image messages:** photos are resized and JPEG-compressed to a maximum of 2 MiB, stored in app-private files, then sent using Nearby's native FILE payload type. A small metadata packet carries the file-payload ID, so the image and its message can arrive independently without being mismatched. The receiver waits until the file transfer completes, copies it into app-private storage, marks the message image ready, and then relays it onward. Only an attachment ID is passed through Android Binder intents.
-- **Peer catch-up:** newly connected phones exchange a recent message history, cached public profiles and deletion records. Stored attachment files associated with the history are synchronized too.
-- **Automatic connection fallback:** phones normally elect one connection initiator to avoid duplicate requests. If that phone does not discover the other due to scan throttling, the other side tries after a short delay.
-- **Connection retry:** failed advertising or discovery operations are retried; connection handshakes have timeouts so a missing callback cannot leave a peer permanently stuck as pending. Failed payload transfers trigger a bounded retry of retained messages and photos.
-- **Fast catch-up:** recent chat history is sent before profile and deletion metadata, and frames are paced to avoid flooding the Nearby transfer queue.
-- **Notifications:** a foreground service maintains the mesh while active and posts notifications for newly received messages, subject to Android notification permission and background limits.
-- **GitHub Actions APK build:** pushes to `main`/`master`, pull requests and manual workflow runs build a debug APK and publish it as `Meshline-debug-apk`.
+> **Project status:** experimental preview. Meshline is not a production-ready emergency communications system. Delivery, background operation, battery use, and compatibility must be tested on real devices before anyone relies on it.
 
-## Requirements for nearby offline communication
+[![Android](https://img.shields.io/badge/Platform-Android-3DDC84?logo=android&logoColor=white)](https://www.android.com/)
+[![Minimum SDK](https://img.shields.io/badge/Android-8.0%2B-blue)](https://developer.android.com/about/versions/oreo)
+[![Kotlin](https://img.shields.io/badge/Language-Kotlin-7F52FF?logo=kotlin&logoColor=white)](https://kotlinlang.org/)
+[![Build](https://github.com/sanchar303/meshline-android/actions/workflows/android.yml/badge.svg?branch=main)](https://github.com/sanchar303/meshline-android/actions/workflows/android.yml)
 
-On each phone:
+## Contents
 
-1. Install the same Meshline APK version (both phones must be updated together; older DIY-BLE builds cannot exchange data with the Nearby Connections transport).
-2. Turn **Bluetooth ON**.
-3. Turn **Wi-Fi ON** as well. Wi-Fi is used for direct peer-to-peer data transfer; the phones do not need to join the same router or have Internet access.
-4. Grant the requested **Nearby Devices** permissions. Older Android versions also ask for location and storage permission because Android gates nearby discovery and Nearby file payload access behind them. Meshline does not read GPS coordinates or browse your photo library.
-5. Allow notifications if incoming message alerts are wanted.
-6. Keep Meshline's foreground-service notification active while the phone should relay messages.
-7. Ensure Google Play services is installed and updated. Nearby Connections is provided by Google Play services and is not available on every Android distribution.
+- [What Meshline does](#what-meshline-does)
+- [How offline delivery works](#how-offline-delivery-works)
+- [Download and install](#download-and-install)
+- [First launch](#first-launch)
+- [Permissions and device requirements](#permissions-and-device-requirements)
+- [Build from source](#build-from-source)
+- [GitHub Actions](#github-actions)
+- [Privacy and security](#privacy-and-security)
+- [Current limitations](#current-limitations)
+- [Report a problem](#report-a-problem)
+- [License](#license)
 
-Android 10–11 may also require the user to grant **Allow all the time** location permission for background discovery. Android 13+ asks for the Nearby Wi-Fi permission as part of the nearby-device permission group. Android 13+ also uses a separate notification permission for normal chat alerts.
+## What Meshline does
 
-## How the mesh behaves
+- **One public room:** every installation joins the same open room, named **Public Lounge**.
+- **Permanent username:** choose a username during setup. It is stored locally and cannot be edited through the app. Usernames are normalized to lowercase and must contain 3–20 letters, numbers, or underscores.
+- **Editable public profile:** display name and bio can be updated later. Tap a sender's name or username to view their profile.
+- **Text messages and clickable links:** messages support up to 320 characters. Recognized URLs and common domain names can be opened in the device browser.
+- **Photo messages:** choose an image from the device. Meshline compresses it to JPEG, resizes it when needed, and stores it in app-private storage. The current source sets a 2 MB attachment ceiling.
+- **Sender-side deletion:** a user can delete their own message. A deletion record is relayed to peers so it can be applied when devices reconnect. The app does not show a delete action for another user's message.
+- **Local message history:** messages, deletion records, and public profiles are stored on the device using Room/SQLite.
+- **Store-and-forward relaying:** new messages are de-duplicated, saved locally, and forwarded to connected peers while their hop budget remains.
+- **Peer catch-up:** when two devices connect, they exchange retained messages, profiles, and deletion records. Photo files are transferred separately from their message metadata.
+- **Background service and notifications:** a user-started foreground service maintains nearby discovery while Android allows it to run and can show notifications for new messages.
 
-Nearby Connections handles radio discovery, connection negotiation and transfer. Meshline advertises and discovers with the same application service ID, accepts incoming Meshline peers, and maintains a small pool of peer links. The status strip distinguishes phones recently discovered from peers with an active data link.
+## How offline delivery works
 
-When A connects to B, their messages and profiles can sync. If B later connects to C, B can relay the stored messages to C. If there is no connected chain of participating phones, the message cannot travel farther. Meshline is **not** a worldwide live server and cannot guarantee instant global delivery.
+Meshline uses **Google Play services Nearby Connections** with the `P2P_CLUSTER` strategy. Nearby Connections abstracts the local radio transport and can use Bluetooth, Bluetooth Low Energy, and Wi-Fi technologies to discover nearby devices and exchange data. It is designed to work without an Internet connection.
 
-The prototype limits simultaneous links to avoid excessive radio contention. In a crowded area it will not connect to every phone at once. Delivery speed depends on the distance between phones, radio conditions, device density, Google Play services, Android background restrictions and handset-specific behavior.
+A typical relay path looks like this:
 
-## Build and download the APK
+1. Phone A sends a message while Phone B is nearby.
+2. B stores the message and can relay it to another Meshline phone when a connection is available.
+3. Phone C can receive the message from B later, even if C was not near A when A originally sent it.
 
-1. Create a GitHub repository and upload/push the contents of this project.
-2. Open the repository's **Actions** tab.
-3. Select **Build Meshline Android APK**.
-4. Choose **Run workflow**, or push a commit to `main`/`master`.
-5. Open the successful workflow run and download **Meshline-debug-apk**.
-6. Extract the downloaded artifact ZIP; it contains `app-debug.apk`.
+Each message starts with a finite hop budget. A relay reduces that budget, preventing a message from circulating forever. Message IDs are stored locally to suppress duplicates.
 
-The workflow is `.github/workflows/android.yml`. It installs Android SDK Platform 36 and Build Tools 36.0.0, then builds with Gradle 8.14.8, Kotlin Gradle Plugin 2.4.21, KSP2 2.3.15 and JDK 17.
+**This is not a global live chat server.** A message cannot reach a distant phone unless the devices come within communication range through a working chain of Meshline peers. Delivery can be delayed or may never happen if no suitable relay path forms. The local databases on different phones are synchronized opportunistically; there is no single worldwide database.
 
-## Kotlin, Room and Gradle compatibility
+Meshline does not require mobile data or an Internet connection for the peer-to-peer exchange itself. It does require Google Play services and the local radios needed by Nearby Connections. Keep **Bluetooth and Wi-Fi enabled** for the best chance of discovery and transfer. You do not need to pair phones manually in Android Bluetooth settings.
 
-The Nearby 19.5.1 dependency contains Kotlin 2.4.0 metadata, so the project uses Kotlin Gradle Plugin 2.4.21. The previous build then failed inside Room's KAPT processor: its metadata reader only accepted metadata through 2.3.0. Room's official Kotlin setup recommends KSP, so this project now removes KAPT entirely and runs Room 2.8.5 through KSP2 2.3.15. KSP2 has standalone versioning and supports Kotlin Gradle Plugin 2.2.10 or newer, Gradle 8.13 or newer, and Android Gradle Plugin 8.12 or newer. The build uses Gradle 8.14.8 to avoid the Gradle 8.13 deprecation warning emitted by the previous toolchain.
+## Download and install
 
-## Local build
+1. Open the repository's [Releases page](https://github.com/sanchar303/meshline-android/releases).
+2. Download the APK attached to the release you want to test.
+3. Open the APK on your Android phone. Android may ask you to allow installation from the browser or file manager that opened it.
+4. Review the release notes before installing, especially the **Known issues** section.
 
-Open the project in Android Studio with Android SDK Platform 36 and JDK 17. The project uses Kotlin 2.4.21 to read the Kotlin 2.4 metadata shipped in Google Play services Nearby 19.5.1. Or use Gradle 8.14.8 from the command line:
+### Important note about the v1.6.3 debug APK
+
+The `Meshline_v1.6.3-debug_20261210.apk` build is an older debug preview. The v1.6.3 source manifest restricted `ACCESS_WIFI_STATE` to Android API 32 and below. On Android 13 (API 33) and later, this can cause Nearby discovery to fail with `MISSING_PERMISSION_ACCESS_WIFI_STATE (8032)`.
+
+The permission restriction was corrected in the v1.6.4 source. **Do not present the v1.6.3 APK as the recommended current download for Android 13+ users.** Build and test an APK from the corrected v1.6.4 source before making that the main public download.
+
+## First launch
+
+1. Open Meshline and create a profile.
+2. Choose a username carefully. It is permanent within that local installation and cannot be changed in the app later.
+3. Set a display name. Unlike the username, the display name and bio can be edited later.
+4. Grant the requested Nearby permissions. Allow notifications if you want message alerts.
+5. Turn on Bluetooth and Wi-Fi, then tap **Connect** if the mesh has not started automatically.
+6. Keep the Meshline foreground-service notification active while you want the device to participate in discovery and relaying.
+
+There is no central username registry. Two people on disconnected devices can independently choose the same username. Meshline uses an internal profile ID to distinguish those local profiles. Clearing app data or uninstalling can erase the locally stored profile and message history.
+
+## Permissions and device requirements
+
+- **Android 8.0 (API 26) or newer.** This is the current minimum SDK in the project.
+- **Google Play services.** Nearby Connections is provided through Google Play services; devices without a compatible installation may not be able to join the mesh.
+- **Bluetooth and Wi-Fi.** Keep both enabled. The app does not need an Internet connection for nearby peer-to-peer message exchange.
+- **Nearby Devices / Bluetooth permissions.** Newer Android versions request the relevant Bluetooth scan, advertise, and connect permissions.
+- **Nearby Wi-Fi permission.** Android 13 and newer may request `NEARBY_WIFI_DEVICES` for supported nearby Wi-Fi operations.
+- **Location permission on older Android versions.** Android versions before the newer Nearby permission model may require location permission for radio discovery. Meshline does not use this permission to read GPS coordinates.
+- **Notification permission.** Android 13 and newer require notification permission for normal chat notifications.
+- **Foreground service.** Android displays an ongoing notification while Meshline's nearby service is active. Battery-management settings on some manufacturers can still restrict background work.
+
+The exact runtime prompts depend on the Android version and device firmware. Grant the permissions shown by the app if you want nearby discovery, photo sharing, and notifications to work.
+
+## Build from source
+
+### Requirements
+
+- Android Studio with Android SDK Platform 36 and Build Tools 36.0.0
+- JDK 17
+- Gradle 8.14.8 (the repository includes the Gradle wrapper)
+- An Android device or emulator for UI testing; nearby peer-to-peer behavior must be validated on physical phones
+
+### Build a debug APK
+
+On macOS or Linux:
 
 ```bash
-gradle --no-daemon clean assembleDebug
+git clone https://github.com/sanchar303/meshline-android.git
+cd meshline-android
+./gradlew assembleDebug
 ```
 
-The APK is generated at:
+On Windows PowerShell:
+
+```powershell
+git clone https://github.com/sanchar303/meshline-android.git
+cd meshline-android
+.\gradlew.bat assembleDebug
+```
+
+The debug APK is created at:
 
 ```text
 app/build/outputs/apk/debug/app-debug.apk
 ```
 
-## Troubleshooting
+### Main build technologies
 
-- **No nearby phones:** confirm both phones run the same Meshline version; enable Bluetooth and Wi-Fi on both; allow Nearby Devices permissions; update Google Play services; open Meshline on both phones and check the status line for advertising/discovery errors.
-- **Phone detected but not linked:** keep both apps open for the first connection test. Radio congestion, scan throttling and battery restrictions can delay connection setup.
-- **Message is saved locally but not seen on the other phone:** the status line must say a peer is linked before real-time delivery can happen. The message is retained locally and should be included in catch-up sync when a peer link is established.
-- **Photo is not sent:** ensure both phones have Wi-Fi enabled and keep both Meshline apps open until the file transfer completes. Photos are compressed to a maximum of 2 MiB and sent as Nearby FILE payloads; failed transfers trigger a limited automatic history/photo retry.
-- **Background relaying stops:** keep the Meshline foreground-service notification visible and remove battery restrictions for the app during testing.
-- **APK cannot update the installed app:** debug APKs generated by different GitHub runners may have different signing keys. Android may require uninstalling the previous debug build first. Uninstalling clears that phone's local Meshline database and profile, so preserve any information you need before doing so.
+| Area | Technology |
+|---|---|
+| Language | Kotlin |
+| UI | Jetpack Compose, Material 3 |
+| Nearby transport | Google Play services Nearby Connections |
+| Local storage | Room / SQLite |
+| Async work | Kotlin Coroutines |
+| Annotation processing | KSP2 |
+| Android build | Android Gradle Plugin, Gradle, JDK 17 |
 
-## Privacy and security notes
+The project uses a foreground Android service for nearby advertising/discovery and peer communication. The service source file is named `BleMeshService.kt`, while the current transport implementation uses Nearby Connections.
 
-There is no account server or central username registry. Public messages and profiles are stored locally and relayed in plaintext at the Meshline application layer. Nearby Connections encrypts the direct peer link, but this prototype does not implement end-to-end encryption, cryptographic identity verification, moderation, anti-spam controls or a global username reservation system. Do not use it for sensitive or confidential conversations.
+## GitHub Actions
 
-## Test status
+The workflow at `.github/workflows/android.yml` builds a debug APK when code is pushed to `main` or `master`, on pull requests, or when manually started.
 
-This revision also removes Room KAPT processing and configures Room 2.8.5 with KSP2 2.3.15, addressing the Kotlin metadata 2.4.0 versus KAPT metadata-reader 2.3.0 failure. It updates the wrapper and GitHub Actions build to Gradle 8.14.8. The previous transport changes remain: Nearby FILE payloads, payload-ID matching, completed-file handling, bounded connection timeouts, retries, and prioritized message history. XML, workflow YAML, project configuration assertions and ZIP integrity checks passed in the development environment. A complete Android Gradle build and tests on multiple physical Android phones are still required before public distribution; this environment does not have an Android SDK or Gradle dependency cache. Static inspection cannot guarantee compatibility with every manufacturer's radio stack or background-service policy.
+To download the build artifact:
 
+1. Open the repository's **Actions** tab.
+2. Select **Build Meshline Android APK**.
+3. Open a successful workflow run.
+4. Download the artifact named **Meshline-debug-apk**.
+5. Extract the artifact ZIP to get `app-debug.apk`.
 
-## Transport requirements
+A debug APK is intended for testing. It is not a Play Store release package and is signed with the debug signing configuration.
 
-Meshline 1.6.3 uses Google Nearby Connections. Install the same 1.6.3 APK on every phone and keep Bluetooth and Wi-Fi enabled on each device. Wi-Fi does not need an internet connection; Nearby uses peer-to-peer radio links. Google Play services must be installed and up to date. Grant Nearby Devices permissions on Android 13+, and location permissions on older Android versions. On Android 10–11, allow background location for background discovery. On Android 6–12L, image transfer may also request storage permission.
+## Privacy and security
 
-The previous custom-GATT build is not wire-compatible with this Nearby transport. All participating phones must run the same Meshline build. The GitHub Actions 1.6.3 debug APK installs as `com.sanchar.meshline.debug3`, so it can sit beside earlier `com.sanchar.meshline` and `com.sanchar.meshline.debug` installs. The newer `.debug3` test build starts with a separate local profile/database; the previous `.debug2` install remains untouched. Create the same username on each test phone. The debug and release builds use separate Nearby service IDs.
+Meshline is a **public-room prototype**, not a private messenger.
+
+- Messages, usernames, display names, bios, and attached images are intended to be shared with other Meshline peers.
+- Nearby Connections protects individual device-to-device connections, but Meshline does **not** implement end-to-end encryption across the relay network. A relay device may be able to read the content it receives and forwards.
+- Usernames are not verified or globally reserved. The app's local rule that a user can delete only their own message is not cryptographic proof of authorship; a modified client could forge protocol data.
+- The app has no central moderation service, global account authority, spam prevention, abuse reporting backend, or cloud backup.
+- Do not send passwords, financial details, private photographs, or other sensitive information through the public room.
+
+## Current limitations
+
+- **Experimental:** no production reliability, security, or battery-life guarantees are made.
+- **Range and delivery:** devices must be within local radio range and connected. Multi-hop delivery depends on other Meshline devices encountering one another and successfully relaying data.
+- **Background restrictions:** Android and device manufacturers may pause or stop background activity.
+- **Single public room:** the app currently has one shared room rather than private rooms or direct messages.
+- **Message size:** text is limited to 320 characters.
+- **Photo size:** the current source limits compressed JPEG attachments to 2 MB. Large images are resized and recompressed; some images may still be rejected.
+- **Local retention:** the database keeps up to 1,200 messages, a bounded de-duplication history, and a bounded cache of public profiles/deletion records. This is not an unlimited archive.
+- **Identity:** usernames are fixed locally but are not globally unique, and there is no identity export or recovery service.
+- **Google Play services:** Nearby-based discovery depends on compatible Google Play services.
+- **No end-to-end encryption:** assume that anything sent to the public room can be read by participating relay devices.
+
+## Report a problem
+
+Please open an [Issue](https://github.com/sanchar303/meshline-android/issues) and include as much of the following as possible:
+
+- Phone manufacturer and model
+- Android version and API level
+- Meshline version and whether it is a debug APK
+- Whether Bluetooth and Wi-Fi are enabled
+- Which permissions were granted
+- Number of phones used and approximate distance between them
+- Exact steps to reproduce the issue
+- The full error/status text shown by Meshline
+- Relevant GitHub Actions build log, if the problem is a build failure
+
+For message/photo problems, say whether peer discovery succeeded, whether a connection was established, and whether the text message or image transfer failed.
+
+## License
+
+This repository currently has no `LICENSE` file. Until a license is added, do not assume that the source may be redistributed, modified, or incorporated into another project. If the intention is to invite reuse and contributions, add an explicit open-source license to the repository.
+
+---
+
+Meshline is an independent experimental project. Nearby Connections and Google Play services are Google technologies; this project is not affiliated with or endorsed by Google.
