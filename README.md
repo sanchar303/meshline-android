@@ -50,15 +50,15 @@ The prototype limits simultaneous links to avoid excessive radio contention. In 
 5. Open the successful workflow run and download **Meshline-debug-apk**.
 6. Extract the downloaded artifact ZIP; it contains `app-debug.apk`.
 
-The workflow is `.github/workflows/android.yml`. It installs Android SDK Platform 36 and Build Tools 36.0.0, then builds with Gradle 8.13, Kotlin Gradle Plugin 2.4.21 and JDK 17.
+The workflow is `.github/workflows/android.yml`. It installs Android SDK Platform 36 and Build Tools 36.0.0, then builds with Gradle 8.14.8, Kotlin Gradle Plugin 2.4.21, KSP2 2.3.15 and JDK 17.
 
-## Kotlin and Gradle compatibility
+## Kotlin, Room and Gradle compatibility
 
-The Nearby 19.5.1 dependency contains Kotlin 2.4.0 metadata. The previous Kotlin 2.2.21 compiler could not read that metadata and failed during `kaptGenerateStubsDebugKotlin`. This project now aligns the Android, Compose compiler and Kapt Kotlin plugins at 2.4.21. Kotlin 2.4.20–2.4.21 supports Gradle 7.6.3–9.7.0 and Android Gradle Plugin 8.5.2–9.3.1, which includes this project's Gradle 8.13 and AGP 8.13.2 combination.
+The Nearby 19.5.1 dependency contains Kotlin 2.4.0 metadata, so the project uses Kotlin Gradle Plugin 2.4.21. The previous build then failed inside Room's KAPT processor: its metadata reader only accepted metadata through 2.3.0. Room's official Kotlin setup recommends KSP, so this project now removes KAPT entirely and runs Room 2.8.5 through KSP2 2.3.15. KSP2 has standalone versioning and supports Kotlin Gradle Plugin 2.2.10 or newer, Gradle 8.13 or newer, and Android Gradle Plugin 8.12 or newer. The build uses Gradle 8.14.8 to avoid the Gradle 8.13 deprecation warning emitted by the previous toolchain.
 
 ## Local build
 
-Open the project in Android Studio with Android SDK Platform 36 and JDK 17. The project uses Kotlin 2.4.21 to read the Kotlin 2.4 metadata shipped in Google Play services Nearby 19.5.1. Or use Gradle 8.13 from the command line:
+Open the project in Android Studio with Android SDK Platform 36 and JDK 17. The project uses Kotlin 2.4.21 to read the Kotlin 2.4 metadata shipped in Google Play services Nearby 19.5.1. Or use Gradle 8.14.8 from the command line:
 
 ```bash
 gradle --no-daemon clean assembleDebug
@@ -85,11 +85,11 @@ There is no account server or central username registry. Public messages and pro
 
 ## Test status
 
-This update replaces photo byte blobs with Nearby FILE payloads, matches file and metadata by payload ID, waits for completed incoming file transfers before saving them, closes completed file handles, removes large image bytes from Binder intents, adds a bounded connection-handshake timeout, retries retained history after transfer failures, and sends chat history before metadata during first sync. XML, workflow YAML and Kotlin parser checks passed in the development environment. A complete Android Gradle build and tests on multiple physical Android phones are still required before public distribution; this environment does not have an Android SDK/Gradle dependency cache or external dependency access. Static inspection cannot guarantee compatibility with every manufacturer's radio stack or background-service policy.
+This revision also removes Room KAPT processing and configures Room 2.8.5 with KSP2 2.3.15, addressing the Kotlin metadata 2.4.0 versus KAPT metadata-reader 2.3.0 failure. It updates the wrapper and GitHub Actions build to Gradle 8.14.8. The previous transport changes remain: Nearby FILE payloads, payload-ID matching, completed-file handling, bounded connection timeouts, retries, and prioritized message history. XML, workflow YAML, project configuration assertions and ZIP integrity checks passed in the development environment. A complete Android Gradle build and tests on multiple physical Android phones are still required before public distribution; this environment does not have an Android SDK or Gradle dependency cache. Static inspection cannot guarantee compatibility with every manufacturer's radio stack or background-service policy.
 
 
 ## Transport requirements
 
-Meshline 1.6.2 uses Google Nearby Connections. Install the same 1.6.2 APK on every phone and keep Bluetooth and Wi-Fi enabled on each device. Wi-Fi does not need an internet connection; Nearby uses peer-to-peer radio links. Google Play services must be installed and up to date. Grant Nearby Devices permissions on Android 13+, and location permissions on older Android versions. On Android 10–11, allow background location for background discovery. On Android 6–12L, image transfer may also request storage permission.
+Meshline 1.6.3 uses Google Nearby Connections. Install the same 1.6.3 APK on every phone and keep Bluetooth and Wi-Fi enabled on each device. Wi-Fi does not need an internet connection; Nearby uses peer-to-peer radio links. Google Play services must be installed and up to date. Grant Nearby Devices permissions on Android 13+, and location permissions on older Android versions. On Android 10–11, allow background location for background discovery. On Android 6–12L, image transfer may also request storage permission.
 
-The previous custom-GATT build is not wire-compatible with this Nearby transport. All participating phones must run the same Meshline build. The GitHub Actions debug APK installs as `com.sanchar.meshline.debug3`, so it can sit beside earlier `com.sanchar.meshline` and `com.sanchar.meshline.debug` installs. The newer `.debug3` test build starts with a separate local profile/database; the previous `.debug2` install remains untouched. Create the same username on each test phone. The debug and release builds use separate Nearby service IDs.
+The previous custom-GATT build is not wire-compatible with this Nearby transport. All participating phones must run the same Meshline build. The GitHub Actions 1.6.3 debug APK installs as `com.sanchar.meshline.debug3`, so it can sit beside earlier `com.sanchar.meshline` and `com.sanchar.meshline.debug` installs. The newer `.debug3` test build starts with a separate local profile/database; the previous `.debug2` install remains untouched. Create the same username on each test phone. The debug and release builds use separate Nearby service IDs.
