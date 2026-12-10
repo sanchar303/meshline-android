@@ -1,7 +1,12 @@
 package com.sanchar.meshline.ui
 
+import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -11,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -23,10 +29,15 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.ClickableText
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ChatBubbleOutline
+import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PersonOutline
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.WifiTethering
@@ -35,6 +46,9 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -46,6 +60,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -54,21 +69,31 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.TextStyle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.sanchar.meshline.data.AppGraph
+import com.sanchar.meshline.data.AttachmentStore
 import com.sanchar.meshline.data.MessageEntity
 import com.sanchar.meshline.data.ProfileEntity
 import com.sanchar.meshline.data.UserProfile
 import com.sanchar.meshline.mesh.BleMeshService
 import com.sanchar.meshline.mesh.MeshState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -214,8 +239,25 @@ fun ChatScreen(
     val listState = rememberLazyListState()
     var draft by rememberSaveable { mutableStateOf("") }
     var selectedProfile by remember { mutableStateOf<ProfileEntity?>(null) }
+    var pendingDelete by remember { mutableStateOf<MessageEntity?>(null) }
+    var pendingAttachmentId by rememberSaveable { mutableStateOf<String?>(null) }
     var errorText by remember { mutableStateOf("") }
     var initialScrollDone by rememberSaveable { mutableStateOf(false) }
+
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                errorText = "Preparing image…"
+                val attachment = withContext(Dispatchers.IO) { AttachmentStore.importImage(context, uri) }
+                if (attachment == null) {
+                    errorText = "Could not prepare that image. Try a smaller photo."
+                } else {
+                    pendingAttachmentId = attachment.id
+                    errorText = ""
+                }
+            }
+        }
+    }
 
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
@@ -231,7 +273,8 @@ fun ChatScreen(
 
     fun sendMessage() {
         val body = draft.trim()
-        if (body.isEmpty()) return
+        val attachmentId = pendingAttachmentId
+        if (body.isEmpty() && attachmentId == null) return
         if (body.length > 320) {
             errorText = "Messages are limited to 320 characters."
             return
@@ -243,16 +286,32 @@ fun ChatScreen(
             displayName = profile.displayName,
             body = body,
             createdAt = System.currentTimeMillis(),
-            hopsLeft = 64
+            hopsLeft = 64,
+            attachmentId = attachmentId,
+            attachmentType = if (attachmentId != null) AttachmentStore.IMAGE_MIME else null,
+            attachmentReady = attachmentId != null
         )
         draft = ""
+        pendingAttachmentId = null
         errorText = ""
         scope.launch {
             val inserted = AppGraph.repository.addMessage(message)
-            if (inserted && meshState.active) {
-                BleMeshService.sendMessage(context, message)
-            } else if (inserted) {
-                Toast.makeText(context, "Saved on this phone. Connect to the mesh to relay it.", Toast.LENGTH_LONG).show()
+            if (inserted) {
+                if (meshState.active) {
+                    BleMeshService.sendMessage(context, message)
+                    attachmentId?.let { id ->
+                        val bytes = withContext(Dispatchers.IO) { AttachmentStore.read(context, id) }
+                        if (bytes != null) {
+                            BleMeshService.sendAttachment(context, id, AttachmentStore.IMAGE_MIME, bytes)
+                        }
+                    }
+                } else {
+                    Toast.makeText(
+                        context,
+                        "Saved on this phone. It will sync when a nearby Meshline phone connects.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         }
     }
@@ -318,14 +377,17 @@ fun ChatScreen(
                 Spacer(Modifier.width(9.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        if (meshState.active) "MESH ACTIVE · ${meshState.nearbyPeers} NEARBY" else "MESH NOT CONNECTED",
+                        if (meshState.active) "MESH ACTIVE · ${meshState.nearbyPeers} NEARBY · ${meshState.connectedPeers} LINKED" else "MESH NOT CONNECTED",
                         color = if (meshState.active) Color(0xFF9DEBD9) else Color(0xFFFFCB8C),
                         fontSize = 10.sp,
                         letterSpacing = 0.8.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        if (meshState.active) "Messages relay when phones come within range." else meshState.status,
+                        if (meshState.active) {
+                            if (meshState.nearbyPeers > 0) "Nearby Meshline phones detected. Messages relay automatically."
+                            else "Actively scanning for Meshline phones nearby…"
+                        } else meshState.status,
                         color = Color(0xFFACB9C7),
                         fontSize = 11.sp,
                         maxLines = 2,
@@ -397,7 +459,8 @@ fun ChatScreen(
                                         lastSeenAt = message.createdAt
                                     )
                             }
-                        }
+                        },
+                        onDelete = { pendingDelete = message }
                     )
                 }
             }
@@ -411,30 +474,49 @@ fun ChatScreen(
             color = Color(0xFF101A27),
             tonalElevation = 5.dp
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.Bottom
-            ) {
-                OutlinedTextField(
-                    value = draft,
-                    onValueChange = { draft = it.take(320); errorText = "" },
-                    modifier = Modifier.weight(1f),
-                    placeholder = { Text("Write to everyone…", color = Color(0xFF788CA2), fontSize = 13.sp) },
-                    shape = RoundedCornerShape(17.dp),
-                    maxLines = 4,
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                    colors = fieldColors(),
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = Color(0xFFEAF2FA))
-                )
-                Spacer(Modifier.width(9.dp))
-                Surface(
-                    onClick = ::sendMessage,
-                    enabled = draft.trim().isNotEmpty(),
-                    shape = RoundedCornerShape(16.dp),
-                    color = if (draft.trim().isNotEmpty()) Color(0xFF7ADCF2) else Color(0xFF263545)
+            Column {
+                if (pendingAttachmentId != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 8.dp, top = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.AddPhotoAlternate, contentDescription = null, tint = Color(0xFF8CEBFA), modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Photo ready · will be shared over the mesh", color = Color(0xFFB8C8D8), fontSize = 11.sp, modifier = Modifier.weight(1f))
+                        IconButton(onClick = { pendingAttachmentId = null }, modifier = Modifier.size(30.dp)) {
+                            Icon(Icons.Default.Close, contentDescription = "Remove photo", tint = Color(0xFF9AABBD), modifier = Modifier.size(17.dp))
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.Bottom
                 ) {
-                    Box(modifier = Modifier.size(52.dp), contentAlignment = Alignment.Center) {
-                        Icon(Icons.Default.Send, contentDescription = "Send message", tint = if (draft.trim().isNotEmpty()) Color(0xFF08212A) else Color(0xFF74879B), modifier = Modifier.size(20.dp))
+                    IconButton(onClick = { imagePicker.launch("image/*") }, modifier = Modifier.size(46.dp)) {
+                        Icon(Icons.Default.AddPhotoAlternate, contentDescription = "Attach image", tint = Color(0xFF8CEBFA), modifier = Modifier.size(23.dp))
+                    }
+                    OutlinedTextField(
+                        value = draft,
+                        onValueChange = { draft = it.take(320); errorText = "" },
+                        modifier = Modifier.weight(1f),
+                        placeholder = { Text("Write to everyone…", color = Color(0xFF788CA2), fontSize = 13.sp) },
+                        shape = RoundedCornerShape(17.dp),
+                        maxLines = 4,
+                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                        colors = fieldColors(),
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = Color(0xFFEAF2FA))
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    val canSend = draft.trim().isNotEmpty() || pendingAttachmentId != null
+                    Surface(
+                        onClick = ::sendMessage,
+                        enabled = canSend,
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (canSend) Color(0xFF7ADCF2) else Color(0xFF263545)
+                    ) {
+                        Box(modifier = Modifier.size(50.dp), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.Send, contentDescription = "Send message", tint = if (canSend) Color(0xFF08212A) else Color(0xFF74879B), modifier = Modifier.size(20.dp))
+                        }
                     }
                 }
             }
@@ -452,8 +534,33 @@ fun ChatScreen(
                     onProfileUpdated(updated)
                     scope.launch { AppGraph.repository.saveProfile(updated.toEntity()) }
                     BleMeshService.publishProfile(context)
-                    selectedProfile = updated.toEntity()
+                    selectedProfile = null
+                    Toast.makeText(context, "Profile saved successfully.", Toast.LENGTH_SHORT).show()
                 }
+            }
+        )
+    }
+
+    pendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            containerColor = Color(0xFF142131),
+            title = { Text("Delete your message?", color = Color(0xFFEAF2FA), fontWeight = FontWeight.Bold) },
+            text = { Text("This removes your message from the public room and sends a deletion notice through the mesh. Offline phones will receive it when they reconnect.", color = Color(0xFFB3C1D0)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDelete = null
+                    scope.launch {
+                        val deletion = AppGraph.repository.deleteOwnMessage(target.id, profile.userId)
+                        if (deletion != null) {
+                            BleMeshService.sendDeletion(context, deletion)
+                            Toast.makeText(context, "Message deleted.", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }) { Text("Delete message", color = Color(0xFFFF929C), fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("Cancel", color = Color(0xFF9AACBF)) }
             }
         )
     }
@@ -463,8 +570,11 @@ fun ChatScreen(
 private fun MessageBubble(
     message: MessageEntity,
     isMine: Boolean,
-    onProfileClick: () -> Unit
+    onProfileClick: () -> Unit,
+    onDelete: () -> Unit
 ) {
+    val context = LocalContext.current
+    var showActions by remember(message.id) { mutableStateOf(false) }
     val bubbleColor = if (isMine) Color(0xFF173344) else Color(0xFF151F2D)
     val borderColor = if (isMine) Color(0xFF28566A) else Color(0xFF28394B)
     Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = if (isMine) Alignment.End else Alignment.Start) {
@@ -500,12 +610,92 @@ private fun MessageBubble(
                         }
                     }
                     Text(formatTime(message.createdAt), color = Color(0xFF7F91A6), fontSize = 9.sp)
+                    if (isMine) {
+                        Box {
+                            IconButton(onClick = { showActions = true }, modifier = Modifier.size(27.dp)) {
+                                Icon(Icons.Default.MoreVert, contentDescription = "Message actions", tint = Color(0xFF91A5B9), modifier = Modifier.size(17.dp))
+                            }
+                            DropdownMenu(expanded = showActions, onDismissRequest = { showActions = false }) {
+                                DropdownMenuItem(
+                                    text = { Text("Delete message") },
+                                    leadingIcon = { Icon(Icons.Default.DeleteOutline, contentDescription = null) },
+                                    onClick = { showActions = false; onDelete() }
+                                )
+                            }
+                        }
+                    }
                 }
-                Spacer(Modifier.height(4.dp))
-                Text(message.body, color = Color(0xFFEDF3F9), fontSize = 14.sp, lineHeight = 20.sp)
+                if (message.body.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    ClickableMessageText(message.body)
+                }
+                val currentAttachmentId = message.attachmentId
+                if (currentAttachmentId != null) {
+                    val bitmap by produceState<android.graphics.Bitmap?>(
+                        initialValue = null,
+                        currentAttachmentId,
+                        message.attachmentReady
+                    ) {
+                        value = withContext(Dispatchers.IO) {
+                            AttachmentStore.decodeBitmap(context, currentAttachmentId)
+                        }
+                    }
+                    Spacer(Modifier.height(7.dp))
+                    if (bitmap != null) {
+                        Image(
+                            bitmap = bitmap!!.asImageBitmap(),
+                            contentDescription = "Shared image",
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp),
+                            contentScale = ContentScale.Fit
+                        )
+                    } else {
+                        Text("Receiving photo…", color = Color(0xFF91A5B9), fontSize = 11.sp)
+                    }
+                }
             }
         }
     }
+}
+
+@Composable
+private fun ClickableMessageText(body: String) {
+    val context = LocalContext.current
+    val annotated = remember(body) {
+        buildAnnotatedString {
+            val linkPattern = Regex("(?i)(?:https?://|www\\.)[^\\s<>]+|(?:[a-z0-9-]+\\.)+[a-z]{2,}(?:/[^\\s<>]*)?")
+            var cursor = 0
+            linkPattern.findAll(body).forEach { match ->
+                if (match.range.first > cursor) append(body.substring(cursor, match.range.first))
+                val raw = match.value
+                val clean = raw.trimEnd('.', ',', ';', ':', '!', '?', ')', ']', '}')
+                val trailing = raw.substring(clean.length)
+                val url = if (clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true)) {
+                    clean
+                } else "https://$clean"
+                pushStringAnnotation(tag = "URL", annotation = url)
+                withStyle(SpanStyle(color = Color(0xFF7ADCF2), textDecoration = TextDecoration.Underline)) {
+                    append(clean)
+                }
+                pop()
+                append(trailing)
+                cursor = match.range.last + 1
+            }
+            if (cursor < body.length) append(body.substring(cursor))
+        }
+    }
+    ClickableText(
+        text = annotated,
+        style = TextStyle(color = Color(0xFFEDF3F9), fontSize = 14.sp, lineHeight = 20.sp),
+        onClick = { offset ->
+            annotated.getStringAnnotations("URL", offset, offset).firstOrNull()?.let { annotation ->
+                runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(annotation.item)))
+                }.onFailure {
+                    Toast.makeText(context, "No app can open this link.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    )
 }
 
 @Composable

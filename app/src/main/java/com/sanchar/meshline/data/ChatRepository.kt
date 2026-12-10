@@ -10,9 +10,10 @@ class ChatRepository(
     private val messageTrimCounter = AtomicInteger(0)
     private val seenTrimCounter = AtomicInteger(0)
     private val profileTrimCounter = AtomicInteger(0)
+    private val deletedTrimCounter = AtomicInteger(0)
 
     suspend fun addMessage(message: MessageEntity): Boolean {
-        if (message.body.isBlank() || message.body.length > MAX_MESSAGE_LENGTH) return false
+        if ((message.body.isBlank() && message.attachmentId == null) || message.body.length > MAX_MESSAGE_LENGTH) return false
         val inserted = messageDao.insertMessageIfUnseen(message)
         if (!inserted) return false
 
@@ -34,6 +35,39 @@ class ChatRepository(
 
     suspend fun allMessagesNewestFirst(): List<MessageEntity> =
         messageDao.allMessagesNewestFirst()
+
+    suspend fun deleteOwnMessage(messageId: String, authorId: String): DeletedMessageEntity? {
+        val tombstone = messageDao.deleteOwnMessage(
+            messageId = messageId,
+            authorId = authorId,
+            deletedAt = System.currentTimeMillis(),
+            hopsLeft = 64
+        ) ?: return null
+        if (messageTrimCounter.incrementAndGet() >= 32) {
+            messageTrimCounter.set(0)
+            messageDao.trimMessages()
+        }
+        if (deletedTrimCounter.incrementAndGet() >= 128) {
+            deletedTrimCounter.set(0)
+            messageDao.trimDeletedMessages()
+        }
+        return tombstone
+    }
+
+    suspend fun applyRemoteDeletion(tombstone: DeletedMessageEntity): Boolean {
+        val applied = messageDao.applyRemoteDeletion(tombstone)
+        if (applied && deletedTrimCounter.incrementAndGet() >= 128) {
+            deletedTrimCounter.set(0)
+            messageDao.trimDeletedMessages()
+        }
+        return applied
+    }
+
+    suspend fun allDeletedMessagesNewestFirst(limit: Int = 100): List<DeletedMessageEntity> =
+        messageDao.deletedMessagesNewestFirst(limit)
+
+    suspend fun markAttachmentReady(attachmentId: String) =
+        messageDao.markAttachmentReady(attachmentId)
 
     /** Saves only actual public-profile changes, allowing profiles to be safely relayed without loops. */
     suspend fun saveProfile(profile: ProfileEntity): Boolean {
@@ -68,7 +102,7 @@ class ChatRepository(
 
     companion object {
         const val MAX_MESSAGE_LENGTH = 320
-        const val SYNC_BATCH_SIZE = 2
+        const val SYNC_BATCH_SIZE = 5
         const val MESSAGE_RETENTION = 1200
     }
 }

@@ -22,7 +22,6 @@ import android.bluetooth.le.AdvertiseSettings
 import android.bluetooth.le.BluetoothLeAdvertiser
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
-import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.BroadcastReceiver
@@ -42,6 +41,8 @@ import com.sanchar.meshline.MainActivity
 import com.sanchar.meshline.R
 import com.sanchar.meshline.data.AppGraph
 import com.sanchar.meshline.data.ChatRepository
+import com.sanchar.meshline.data.AttachmentStore
+import com.sanchar.meshline.data.DeletedMessageEntity
 import com.sanchar.meshline.data.MessageEntity
 import com.sanchar.meshline.data.ProfileEntity
 import kotlinx.coroutines.CoroutineScope
@@ -62,6 +63,12 @@ import java.util.concurrent.ConcurrentLinkedQueue
  */
 class BleMeshService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val discoveryPruneRunnable = object : Runnable {
+        override fun run() {
+            pruneDiscoveredPeers()
+            if (meshStarted) mainHandler.postDelayed(this, DISCOVERY_PRUNE_INTERVAL_MS)
+        }
+    }
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private var bluetoothAdapter: BluetoothAdapter? = null
@@ -93,6 +100,9 @@ class BleMeshService : Service() {
     private val serverPeers = ConcurrentHashMap<String, ServerPeer>()
     private val frameAssemblies = ConcurrentHashMap<String, FrameAssembly>()
     private val reconnectAfter = ConcurrentHashMap<String, Long>()
+    private val discoveredPeers = ConcurrentHashMap<String, Long>()
+    private val forwardedAttachments = ConcurrentHashMap.newKeySet<String>()
+    private val attachmentAssemblies = ConcurrentHashMap<String, IncomingAttachment>()
     private val serverReadyQueue = ConcurrentLinkedQueue<String>()
     private val serverScheduled = ConcurrentHashMap.newKeySet<String>()
 
@@ -117,6 +127,14 @@ class BleMeshService : Service() {
 
     private data class FrameAssembly(
         val total: Int,
+        val chunks: Array<ByteArray?>,
+        val createdAt: Long = System.currentTimeMillis()
+    )
+
+    private data class IncomingAttachment(
+        val total: Int,
+        val mimeType: String,
+        val hopsLeft: Int,
         val chunks: Array<ByteArray?>,
         val createdAt: Long = System.currentTimeMillis()
     )
@@ -147,6 +165,19 @@ class BleMeshService : Service() {
             ACTION_SEND_PACKET -> {
                 val packet = intent.getByteArrayExtra(EXTRA_PACKET)
                 if (packet != null) broadcastPacket(packet)
+                if (!meshStarted) startMesh()
+            }
+            ACTION_SEND_ATTACHMENT -> {
+                val attachmentId = intent.getStringExtra(EXTRA_ATTACHMENT_ID)
+                val bytes = intent.getByteArrayExtra(EXTRA_ATTACHMENT_BYTES)
+                val mimeType = intent.getStringExtra(EXTRA_ATTACHMENT_MIME) ?: AttachmentStore.IMAGE_MIME
+                if (attachmentId != null && bytes != null) {
+                    broadcastAttachment(attachmentId, mimeType, bytes, DEFAULT_HOPS)
+                }
+                if (!meshStarted) startMesh()
+            }
+            ACTION_SEND_DELETE -> {
+                intent.getByteArrayExtra(EXTRA_PACKET)?.let { broadcastPacket(it) }
                 if (!meshStarted) startMesh()
             }
             ACTION_REPUBLISH_PROFILE -> {
@@ -261,8 +292,8 @@ class BleMeshService : Service() {
     private fun beginDiscovery() {
         try {
             val settings = AdvertiseSettings.Builder()
-                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_POWER)
-                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
                 .setConnectable(true)
                 .setTimeout(0)
                 .build()
@@ -279,15 +310,16 @@ class BleMeshService : Service() {
                 .build()
             advertiser?.startAdvertising(settings, advertiseData, advertiseCallback)
 
-            val filter = ScanFilter.Builder()
-                .setServiceData(ParcelUuid(SERVICE_UUID), ByteArray(TRANSPORT_ID_BYTES), ByteArray(TRANSPORT_ID_BYTES))
-                .build()
+            // Android OEMs vary in how strictly hardware service-data filters are applied.
+            // Scan without a hardware filter and validate the Meshline service UUID in Kotlin.
             val scanSettings = ScanSettings.Builder()
-                .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
+                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                 .setReportDelay(0)
                 .build()
-            scanner?.startScan(listOf(filter), scanSettings, scanCallback)
-            MeshRuntime.update(true, "Discovering nearby Meshline phones", connectedPeerCount())
+            scanner?.startScan(emptyList(), scanSettings, scanCallback)
+            mainHandler.removeCallbacks(discoveryPruneRunnable)
+            mainHandler.postDelayed(discoveryPruneRunnable, DISCOVERY_PRUNE_INTERVAL_MS)
+            MeshRuntime.update(true, "Scanning for nearby Meshline phones", 0, connectedPeerCount())
             updateForegroundNotification()
         } catch (_: SecurityException) {
             stopMesh()
@@ -302,13 +334,12 @@ class BleMeshService : Service() {
 
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
-            MeshRuntime.update(true, "Mesh is live · looking for nearby phones", connectedPeerCount())
-            updateForegroundNotification()
+            updatePeerCount()
         }
 
         override fun onStartFailure(errorCode: Int) {
             stopMesh()
-            MeshRuntime.update(false, "BLE advertising failed (code $errorCode)", 0)
+            MeshRuntime.update(false, "BLE advertising failed (code $errorCode)", 0, 0)
             updateForegroundNotification()
         }
     }
@@ -324,7 +355,7 @@ class BleMeshService : Service() {
 
         override fun onScanFailed(errorCode: Int) {
             stopMesh()
-            MeshRuntime.update(false, "BLE scan failed (code $errorCode)", 0)
+            MeshRuntime.update(false, "BLE scan failed (code $errorCode)", 0, 0)
             updateForegroundNotification()
         }
     }
@@ -350,9 +381,12 @@ class BleMeshService : Service() {
     private fun connectToPeer(result: ScanResult) {
         val device = result.device
         val remoteTransportId = result.scanRecord?.getServiceData(ParcelUuid(SERVICE_UUID)) ?: return
-        if (!shouldInitiateConnection(remoteTransportId)) return
         val address = runCatching { device.address }.getOrNull() ?: return
-        if (address.isBlank() || clientPeers.containsKey(address) || serverPeers.containsKey(address)) return
+        if (address.isBlank()) return
+        val wasNewlyDiscovered = discoveredPeers.put(address, System.currentTimeMillis()) == null
+        if (wasNewlyDiscovered) updatePeerCount()
+        if (!shouldInitiateConnection(remoteTransportId)) return
+        if (clientPeers.containsKey(address) || serverPeers.containsKey(address)) return
         val now = System.currentTimeMillis()
         if (reconnectAfter.size > MAX_RETRY_ENTRIES) {
             reconnectAfter.entries.removeAll { it.value <= now }
@@ -633,6 +667,7 @@ class BleMeshService : Service() {
     private suspend fun handlePayload(payload: ByteArray, sourceAddress: String) {
         val decoded = MeshProtocol.decode(payload) ?: return
         val me = AppGraph.profileStore.getProfile()
+
         val incomingProfiles = decoded.profiles + listOfNotNull(decoded.profile)
         val changedProfiles = ArrayList<ProfileEntity>()
         for (incoming in incomingProfiles) {
@@ -643,7 +678,13 @@ class BleMeshService : Service() {
         changedProfiles.chunked(PROFILE_SYNC_BATCH_SIZE).forEach { batch ->
             broadcastPacket(MeshProtocol.encodeProfiles(batch), sourceAddress)
         }
-        if (decoded.messages.isEmpty()) return
+
+        decoded.deletions.forEach { incoming ->
+            val forwarded = incoming.copy(hopsLeft = (incoming.hopsLeft - 1).coerceAtLeast(0))
+            if (AppGraph.repository.applyRemoteDeletion(forwarded) && forwarded.hopsLeft > 0) {
+                broadcastPacket(MeshProtocol.encodeDelete(forwarded), sourceAddress)
+            }
+        }
 
         val newlyStored = ArrayList<MessageEntity>()
         decoded.messages.forEach { incoming ->
@@ -651,6 +692,9 @@ class BleMeshService : Service() {
             val forwarded = incoming.copy(hopsLeft = (incoming.hopsLeft - 1).coerceAtLeast(0))
             val inserted = AppGraph.repository.addMessage(forwarded)
             if (inserted) {
+                if (forwarded.attachmentId != null && AttachmentStore.read(this, forwarded.attachmentId) != null) {
+                    AppGraph.repository.markAttachmentReady(forwarded.attachmentId)
+                }
                 newlyStored += forwarded
                 if (System.currentTimeMillis() - forwarded.createdAt < NOTIFICATION_FRESHNESS_MS) {
                     postChatNotification(forwarded)
@@ -665,31 +709,124 @@ class BleMeshService : Service() {
                 broadcastPacket(MeshProtocol.encodeSync(batch), sourceAddress)
             }
         }
+
+        decoded.attachmentChunk?.let { handleAttachmentChunk(it, sourceAddress) }
+    }
+
+    private suspend fun handleAttachmentChunk(chunk: AttachmentChunk, sourceAddress: String) {
+        if (chunk.total !in 1..MAX_ATTACHMENT_CHUNKS || chunk.index !in 0 until chunk.total) return
+        if (AttachmentStore.read(this, chunk.attachmentId) != null) return
+
+        val now = System.currentTimeMillis()
+        attachmentAssemblies.entries.removeAll { now - it.value.createdAt > ATTACHMENT_ASSEMBLY_TTL_MS }
+        val assembly = attachmentAssemblies.compute(chunk.attachmentId) { _, old ->
+            if (old == null || old.total != chunk.total || old.mimeType != chunk.mimeType) {
+                IncomingAttachment(chunk.total, chunk.mimeType, chunk.hopsLeft, arrayOfNulls(chunk.total))
+            } else old
+        } ?: return
+        val complete = synchronized(assembly) {
+            assembly.chunks[chunk.index] = chunk.bytes
+            assembly.chunks.all { it != null }
+        }
+        if (!complete || !attachmentAssemblies.remove(chunk.attachmentId, assembly)) return
+
+        val output = ByteArrayOutputStream()
+        assembly.chunks.forEach { output.write(it!!) }
+        val imageBytes = output.toByteArray()
+        if (!AttachmentStore.saveBytes(this, chunk.attachmentId, assembly.mimeType, imageBytes)) return
+        AppGraph.repository.markAttachmentReady(chunk.attachmentId)
+
+        if (assembly.hopsLeft > 0 && forwardedAttachments.add(chunk.attachmentId)) {
+            val nextHops = (assembly.hopsLeft - 1).coerceAtLeast(0)
+            imageBytes.toList().chunked(ATTACHMENT_CHUNK_BYTES).forEachIndexed { index, bytes ->
+                val packet = MeshProtocol.encodeAttachmentChunk(
+                    AttachmentChunk(
+                        attachmentId = chunk.attachmentId,
+                        index = index,
+                        total = (imageBytes.size + ATTACHMENT_CHUNK_BYTES - 1) / ATTACHMENT_CHUNK_BYTES,
+                        mimeType = assembly.mimeType,
+                        bytes = bytes.toByteArray(),
+                        hopsLeft = nextHops
+                    )
+                )
+                broadcastPacket(packet, sourceAddress, highPriority = false)
+            }
+        }
     }
 
     private suspend fun profileSyncPackets(): List<ByteArray> {
-        val known = AppGraph.repository.allProfiles().associateBy { it.userId }.toMutableMap()
+        val known = AppGraph.repository.allProfiles().take(SYNC_PROFILE_LIMIT)
+            .associateBy { it.userId }.toMutableMap()
         AppGraph.profileStore.getProfile()?.toEntity()?.let { known[it.userId] = it }
         return known.values.toList().chunked(PROFILE_SYNC_BATCH_SIZE).map(MeshProtocol::encodeProfiles)
     }
 
+    private suspend fun initialSyncPackets(): Pair<List<ByteArray>, List<MessageEntity>> {
+        val packets = ArrayList<ByteArray>()
+        packets += profileSyncPackets()
+        AppGraph.repository.allDeletedMessagesNewestFirst(SYNC_DELETE_LIMIT)
+            .asReversed()
+            .chunked(SYNC_DELETE_BATCH_SIZE)
+            .forEach { packets += MeshProtocol.encodeDeletes(it) }
+        val history = AppGraph.repository.latestMessages(SYNC_HISTORY_LIMIT)
+        history.chunked(ChatRepository.SYNC_BATCH_SIZE).forEach { packets += MeshProtocol.encodeSync(it) }
+        return packets to history
+    }
+
     private fun sendInitialPacketsToClient(peer: ClientPeer) {
         serviceScope.launch {
-            profileSyncPackets().forEach { enqueueClientPacket(peer, it) }
-            val history = AppGraph.repository.allMessagesNewestFirst()
-            history.chunked(ChatRepository.SYNC_BATCH_SIZE).forEach { batch ->
-                enqueueClientPacket(peer, MeshProtocol.encodeSync(batch))
+            val (packets, history) = initialSyncPackets()
+            packets.forEach { enqueueClientPacket(peer, it) }
+            history.filter { it.attachmentReady && it.attachmentId != null }.forEach { message ->
+                enqueueClientAttachment(peer, message)
             }
         }
     }
 
     private fun sendInitialPacketsToServer(peer: ServerPeer) {
         serviceScope.launch {
-            profileSyncPackets().forEach { enqueueServerPacket(peer, it) }
-            val history = AppGraph.repository.allMessagesNewestFirst()
-            history.chunked(ChatRepository.SYNC_BATCH_SIZE).forEach { batch ->
-                enqueueServerPacket(peer, MeshProtocol.encodeSync(batch))
+            val (packets, history) = initialSyncPackets()
+            packets.forEach { enqueueServerPacket(peer, it) }
+            history.filter { it.attachmentReady && it.attachmentId != null }.forEach { message ->
+                enqueueServerAttachment(peer, message)
             }
+        }
+    }
+
+    private fun enqueueClientAttachment(peer: ClientPeer, message: MessageEntity) {
+        val attachmentId = message.attachmentId ?: return
+        val bytes = AttachmentStore.read(this, attachmentId) ?: return
+        attachmentPackets(attachmentId, message.attachmentType ?: AttachmentStore.IMAGE_MIME, bytes, message.hopsLeft)
+            .forEach { enqueueClientPacket(peer, it, highPriority = false) }
+    }
+
+    private fun enqueueServerAttachment(peer: ServerPeer, message: MessageEntity) {
+        val attachmentId = message.attachmentId ?: return
+        val bytes = AttachmentStore.read(this, attachmentId) ?: return
+        attachmentPackets(attachmentId, message.attachmentType ?: AttachmentStore.IMAGE_MIME, bytes, message.hopsLeft)
+            .forEach { enqueueServerPacket(peer, it, highPriority = false) }
+    }
+
+    private fun attachmentPackets(attachmentId: String, mimeType: String, bytes: ByteArray, hopsLeft: Int): List<ByteArray> {
+        val pieces = bytes.toList().chunked(ATTACHMENT_CHUNK_BYTES)
+        return pieces.mapIndexed { index, piece ->
+            MeshProtocol.encodeAttachmentChunk(
+                AttachmentChunk(
+                    attachmentId = attachmentId,
+                    index = index,
+                    total = pieces.size,
+                    mimeType = mimeType,
+                    bytes = piece.toByteArray(),
+                    hopsLeft = hopsLeft
+                )
+            )
+        }
+    }
+
+    private fun broadcastAttachment(attachmentId: String, mimeType: String, bytes: ByteArray, hopsLeft: Int) {
+        if (bytes.isEmpty() || bytes.size > AttachmentStore.MAX_IMAGE_BYTES) return
+        attachmentPackets(attachmentId, mimeType, bytes, hopsLeft).forEach { packet ->
+            broadcastPacket(packet, highPriority = false)
         }
     }
 
@@ -698,13 +835,17 @@ class BleMeshService : Service() {
         broadcastPacket(MeshProtocol.encodeProfile(profile))
     }
 
-    private fun broadcastPacket(packet: ByteArray, excludeAddress: String? = null) {
+    private fun broadcastPacket(
+        packet: ByteArray,
+        excludeAddress: String? = null,
+        highPriority: Boolean = true
+    ) {
         if (packet.isEmpty() || packet.size > MAX_PACKET_BYTES) return
         mainHandler.post {
             clientPeers.values.filter { it.address != excludeAddress }
-                .forEach { enqueueClientPacket(it, packet, highPriority = true) }
+                .forEach { enqueueClientPacket(it, packet, highPriority = highPriority) }
             serverPeers.values.filter { it.device.address != excludeAddress && it.subscribed }
-                .forEach { enqueueServerPacket(it, packet, highPriority = true) }
+                .forEach { enqueueServerPacket(it, packet, highPriority = highPriority) }
         }
     }
 
@@ -874,16 +1015,34 @@ class BleMeshService : Service() {
         advertiser = null
         serverCharacteristic = null
         frameAssemblies.clear()
+        attachmentAssemblies.clear()
+        discoveredPeers.clear()
+        mainHandler.removeCallbacks(discoveryPruneRunnable)
         serverNotifyInFlight = null
-        MeshRuntime.update(false, "Mesh paused", 0)
+        MeshRuntime.update(false, "Mesh paused", 0, 0)
         updateForegroundNotification()
     }
 
     private fun connectedPeerCount(): Int = (clientPeers.keys + serverPeers.keys).toSet().size
 
+    private fun discoveredPeerCount(): Int = discoveredPeers.size
+
+    private fun pruneDiscoveredPeers() {
+        val cutoff = System.currentTimeMillis() - DISCOVERY_PEER_TTL_MS
+        discoveredPeers.entries.removeAll { it.value < cutoff }
+        updatePeerCount()
+    }
+
     private fun updatePeerCount() {
-        val count = connectedPeerCount()
-        MeshRuntime.update(meshStarted, if (meshStarted) "Mesh is live · relaying nearby" else "Mesh paused", count)
+        val connected = connectedPeerCount()
+        MeshRuntime.update(
+            meshStarted,
+            if (meshStarted) {
+                if (discoveredPeerCount() > 0) "Nearby Meshline phones detected" else "Scanning for nearby Meshline phones"
+            } else "Mesh paused",
+            discoveredPeerCount(),
+            connected
+        )
         updateForegroundNotification()
     }
 
@@ -942,11 +1101,12 @@ class BleMeshService : Service() {
 
     private fun postChatNotification(message: MessageEntity) {
         val manager = getSystemService(NotificationManager::class.java)
+        val notificationText = message.body.ifBlank { "Sent a photo" }
         val notification = NotificationCompat.Builder(this, CHAT_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_meshline)
             .setContentTitle(message.displayName)
-            .setContentText(message.body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(message.body))
+            .setContentText(notificationText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(notificationText))
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setAutoCancel(true)
             .setContentIntent(mainPendingIntent())
@@ -958,6 +1118,11 @@ class BleMeshService : Service() {
     companion object {
         private const val ACTION_STOP = "com.sanchar.meshline.STOP"
         private const val ACTION_SEND_PACKET = "com.sanchar.meshline.SEND_PACKET"
+        private const val ACTION_SEND_ATTACHMENT = "com.sanchar.meshline.SEND_ATTACHMENT"
+        private const val ACTION_SEND_DELETE = "com.sanchar.meshline.SEND_DELETE"
+        private const val EXTRA_ATTACHMENT_ID = "attachment_id"
+        private const val EXTRA_ATTACHMENT_BYTES = "attachment_bytes"
+        private const val EXTRA_ATTACHMENT_MIME = "attachment_mime"
         private const val ACTION_REPUBLISH_PROFILE = "com.sanchar.meshline.REPUBLISH_PROFILE"
         private const val EXTRA_PACKET = "packet"
 
@@ -973,9 +1138,19 @@ class BleMeshService : Service() {
         private const val MAX_CLIENT_CONNECTIONS = 3
         private const val MAX_SERVER_CONNECTIONS = 3
         private const val RECONNECT_BACKOFF_MS = 5_000L
-        private const val PROFILE_SYNC_BATCH_SIZE = 5
+        private const val PROFILE_SYNC_BATCH_SIZE = 10
         private const val TRANSPORT_ID_BYTES = 8
         private const val MAX_RETRY_ENTRIES = 512
+        private const val SYNC_HISTORY_LIMIT = 40
+        private const val SYNC_PROFILE_LIMIT = 40
+        private const val SYNC_DELETE_LIMIT = 100
+        private const val SYNC_DELETE_BATCH_SIZE = 20
+        private const val ATTACHMENT_CHUNK_BYTES = 1700
+        private const val MAX_ATTACHMENT_CHUNKS = 32
+        private const val DEFAULT_HOPS = 64
+        private const val DISCOVERY_PEER_TTL_MS = 15_000L
+        private const val DISCOVERY_PRUNE_INTERVAL_MS = 5_000L
+        private const val ATTACHMENT_ASSEMBLY_TTL_MS = 120_000L
 
         private val SERVICE_UUID: UUID = UUID.fromString("5d8b6c10-6a73-4c1a-92e5-2a6a4d455348")
         private val CHARACTERISTIC_UUID: UUID = UUID.fromString("5d8b6c11-6a73-4c1a-92e5-2a6a4d455348")
@@ -999,10 +1174,29 @@ class BleMeshService : Service() {
                 .onFailure { MeshRuntime.update(false, "Allow Nearby Devices to send messages", 0) }
         }
 
+        fun sendDeletion(context: Context, deletion: DeletedMessageEntity) {
+            val intent = Intent(context, BleMeshService::class.java)
+                .setAction(ACTION_SEND_DELETE)
+                .putExtra(EXTRA_PACKET, MeshProtocol.encodeDelete(deletion))
+            runCatching { ContextCompat.startForegroundService(context, intent) }
+                .onFailure { MeshRuntime.update(false, "Deletion saved locally; allow Nearby Devices to sync it", 0, 0) }
+        }
+
+        fun sendAttachment(context: Context, attachmentId: String, mimeType: String, bytes: ByteArray) {
+            if (bytes.isEmpty() || bytes.size > AttachmentStore.MAX_IMAGE_BYTES) return
+            val intent = Intent(context, BleMeshService::class.java)
+                .setAction(ACTION_SEND_ATTACHMENT)
+                .putExtra(EXTRA_ATTACHMENT_ID, attachmentId)
+                .putExtra(EXTRA_ATTACHMENT_MIME, mimeType)
+                .putExtra(EXTRA_ATTACHMENT_BYTES, bytes)
+            runCatching { ContextCompat.startForegroundService(context, intent) }
+                .onFailure { MeshRuntime.update(false, "Image saved locally; allow Nearby Devices to sync it", 0, 0) }
+        }
+
         fun publishProfile(context: Context) {
             val intent = Intent(context, BleMeshService::class.java).setAction(ACTION_REPUBLISH_PROFILE)
             runCatching { ContextCompat.startForegroundService(context, intent) }
-                .onFailure { MeshRuntime.update(false, "Allow Nearby Devices to sync your profile", 0) }
+                .onFailure { MeshRuntime.update(false, "Allow Nearby Devices to sync your profile", 0, 0) }
         }
     }
 }
