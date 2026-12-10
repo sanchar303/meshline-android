@@ -86,3 +86,8 @@ This prototype keeps a small peer pool per phone to reduce radio contention. In 
 ## Before public release
 
 Test with multiple physical Android phones from different manufacturers and Android versions. In particular, verify simultaneous discovery, GATT connection collisions, service restart after process death, message delivery under packet loss, duplicate suppression, reconnection, battery drain, and notification behavior with the screen off. The BLE mesh should not be described as production-grade or globally real-time until those tests pass.
+
+
+## CI build note
+
+The GitHub Actions workflow uses the Android SDK preinstalled on GitHub-hosted Ubuntu runners and installs only the required platform packages. It does not request the obsolete SDK package named `tools`.

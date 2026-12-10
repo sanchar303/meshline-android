@@ -12,9 +12,11 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.sanchar.meshline.data.AppGraph
@@ -141,24 +143,26 @@ private fun MeshlineRoot() {
     }
 
     LaunchedEffect(profile?.userId) {
-        val current = profile
-        if (current != null) {
-            val allBluetoothPermissionsGranted = requiredBluetoothPermissions.all {
-                ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
-            }
-            val manager = context.getSystemService(android.content.Context.BLUETOOTH_SERVICE) as BluetoothManager
-            val legacyBackgroundGranted = Build.VERSION.SDK_INT !in 29..30 ||
-                ContextCompat.checkSelfPermission(
-                    context,
-                    android.Manifest.permission.ACCESS_BACKGROUND_LOCATION
-                ) == PackageManager.PERMISSION_GRANTED
-            if (allBluetoothPermissionsGranted && legacyBackgroundGranted && manager.adapter?.isEnabled == true) {
-                BleMeshService.start(context)
-            }
+        // Capture the delegated state once so Kotlin can safely smart-cast it.
+        val currentProfile = profile ?: return@LaunchedEffect
+        val allBluetoothPermissionsGranted = requiredBluetoothPermissions.all {
+            ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+        }
+        val manager = context.getSystemService(android.content.Context.BLUETOOTH_SERVICE) as BluetoothManager
+        val legacyBackgroundGranted = Build.VERSION.SDK_INT !in 29..30 ||
+            ContextCompat.checkSelfPermission(
+                context,
+                android.Manifest.permission.ACCESS_BACKGROUND_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+        if (currentProfile.userId.isNotBlank() && allBluetoothPermissionsGranted &&
+            legacyBackgroundGranted && manager.adapter?.isEnabled == true
+        ) {
+            BleMeshService.start(context)
         }
     }
 
-    if (profile == null) {
+    val activeProfile = profile
+    if (activeProfile == null) {
         ProfileSetupScreen(
             permissionMessage = permissionMessage,
             onCreateProfile = { username, displayName ->
@@ -174,7 +178,7 @@ private fun MeshlineRoot() {
         )
     } else {
         ChatScreen(
-            profile = profile!!,
+            profile = activeProfile,
             meshState = meshState,
             permissionMessage = permissionMessage,
             onRequestMesh = ::requestMeshAccess,
