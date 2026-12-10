@@ -59,13 +59,18 @@ jobs:
 
       - name: Accept Android SDK licenses
         shell: bash
-        run: yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses
+        run: |
+          # sdkmanager exits after accepting all licenses; `yes` then receives
+          # SIGPIPE. Disable pipefail for this pipeline so the step reports
+          # sdkmanager's exit status instead of `yes`'s expected broken pipe.
+          set +o pipefail
+          yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses
 
       - name: Install Android SDK packages
         shell: bash
         run: |
           set -euo pipefail
-          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
             "platform-tools" \
             "platforms;android-36" \
             "build-tools;36.0.0"
